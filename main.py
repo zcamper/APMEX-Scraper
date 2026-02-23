@@ -1,7 +1,7 @@
 import asyncio
 import re
 from datetime import datetime, timezone
-from urllib.parse import quote_plus, urljoin, urlparse
+from urllib.parse import parse_qs, quote_plus, urljoin, urlparse
 
 from apify import Actor
 from bs4 import BeautifulSoup
@@ -10,6 +10,11 @@ from curl_cffi.requests import Session
 APMEX_HOST = 'www.apmex.com'
 APMEX_HOSTS = {'apmex.com', 'www.apmex.com'}
 SEARCH_URL_TEMPLATE = 'https://www.apmex.com/search?q={query}'
+
+# Unbxd search API (APMEX uses Unbxd for client-side search rendering)
+UNBXD_API_KEY = '6c75a24fd9b5c369578cc79d061f070b'
+UNBXD_SITE_KEY = 'prod-apmex807791568789776'
+UNBXD_SEARCH_URL = f'https://search.unbxd.io/{UNBXD_API_KEY}/{UNBXD_SITE_KEY}/search'
 AVAILABILITY_STATES = ['In Stock', 'Out of Stock', 'Pre-Order', 'Sold Out', 'Coming Soon', 'Discontinued']
 MAX_DESCRIPTION_LENGTH = 2000
 SKIP_PATH_SEGMENTS = ['/about/', '/contact/', '/faq/', '/help/', '/blog/', '/account/', '/cart/', '/checkout/', '/learn/', '/coin-knowledge']
@@ -78,6 +83,61 @@ def is_product_url(url: str) -> bool:
     if path.startswith('product/'):
         return True
     return False
+
+
+def search_unbxd(http: Session, query: str, proxies: dict, rows: int = 48, start: int = 0) -> list[dict]:
+    """Query the Unbxd search API directly to get APMEX search results."""
+    params = {
+        'q': query,
+        'version': 'V2',
+        'rows': str(rows),
+        'start': str(start),
+    }
+    try:
+        resp = http.get(UNBXD_SEARCH_URL, params=params, proxies=proxies, timeout=30)
+        if resp.status_code != 200:
+            Actor.log.warning(f"Unbxd API returned {resp.status_code}")
+            return []
+        data = resp.json()
+    except Exception as e:
+        Actor.log.error(f"Unbxd API request failed: {e}")
+        return []
+
+    total = data.get('response', {}).get('numberOfProducts', 0)
+    raw_products = data.get('response', {}).get('products', [])
+    Actor.log.info(f"Unbxd API: {total} total results, got {len(raw_products)} in this batch (start={start})")
+
+    products = []
+    for p in raw_products:
+        pid = p.get('uniqueId', '') or p.get('productId', '')
+        title = p.get('title', '') or p.get('productName', '')
+        slug = re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-') if title else pid
+        url = f"https://www.apmex.com/product/{pid}/{slug}" if pid else None
+
+        # Try to get product URL from the data directly
+        product_url = p.get('productUrl', '') or p.get('url', '')
+        if product_url:
+            if not product_url.startswith('http'):
+                product_url = f"https://www.apmex.com{product_url}"
+            url = product_url
+
+        price_val = p.get('price', None) or p.get('sortPrice', None)
+        price_text = f"${price_val:,.2f}" if price_val else None
+
+        image = p.get('imageUrl', '') or p.get('image_url', '') or p.get('productImage', '')
+        if image and not image.startswith('http'):
+            image = f"https://www.apmex.com{image}"
+
+        if url and title:
+            products.append({
+                'url': url,
+                'name': title,
+                'price': price_text,
+                'priceNumeric': float(price_val) if price_val else None,
+                'image': image or None,
+            })
+
+    return products
 
 
 def extract_listing_products(html: str, base_url: str) -> list[dict]:
@@ -255,8 +315,78 @@ def init_session(proxies: dict) -> Session:
     return http
 
 
+async def scrape_search(http: Session, query: str, proxies: dict, max_items: int) -> None:
+    """Scrape search results using the Unbxd API."""
+    global products_scraped
+    start = 0
+    rows = min(48, max_items - products_scraped)
+
+    while products_scraped < max_items:
+        products = search_unbxd(http, query, proxies, rows=rows, start=start)
+        if not products:
+            break
+
+        for product in products:
+            if products_scraped >= max_items:
+                break
+
+            prod_url = product['url'].rstrip('/')
+            if prod_url in scraped_urls:
+                continue
+            scraped_urls.add(prod_url)
+
+            # Fetch the full product page for detailed data
+            try:
+                prod_resp = http.get(prod_url, proxies=proxies, timeout=30)
+                if prod_resp.status_code == 200:
+                    details = extract_product_details(prod_resp.text)
+                    await Actor.push_data({
+                        'url': prod_url,
+                        'name': details['name'] or product.get('name', ''),
+                        'price': details['price'] or product.get('price'),
+                        'priceNumeric': details['priceNumeric'] or product.get('priceNumeric'),
+                        'imageUrl': details['imageUrl'] or product.get('image'),
+                        'sku': details['sku'],
+                        'availability': details['availability'],
+                        'description': details['description'],
+                        'scrapedAt': datetime.now(timezone.utc).isoformat(),
+                    })
+                else:
+                    Actor.log.warning(f"Product page {prod_url} returned {prod_resp.status_code}, using API data")
+                    await Actor.push_data({
+                        'url': prod_url,
+                        'name': product.get('name', ''),
+                        'price': product.get('price'),
+                        'priceNumeric': product.get('priceNumeric'),
+                        'imageUrl': product.get('image'),
+                        'sku': None,
+                        'availability': 'In Stock',
+                        'description': None,
+                        'scrapedAt': datetime.now(timezone.utc).isoformat(),
+                    })
+            except Exception as e:
+                Actor.log.warning(f"Failed to fetch product {prod_url}: {e}, using API data")
+                await Actor.push_data({
+                    'url': prod_url,
+                    'name': product.get('name', ''),
+                    'price': product.get('price'),
+                    'priceNumeric': product.get('priceNumeric'),
+                    'imageUrl': product.get('image'),
+                    'sku': None,
+                    'availability': 'In Stock',
+                    'description': None,
+                    'scrapedAt': datetime.now(timezone.utc).isoformat(),
+                })
+
+            products_scraped += 1
+            Actor.log.info(f"Scraped {products_scraped}/{max_items} products")
+
+        start += len(products)
+        rows = min(48, max_items - products_scraped)
+
+
 async def scrape_listing(http: Session, url: str, proxies: dict, max_items: int) -> None:
-    """Scrape a search or category listing page and follow pagination."""
+    """Scrape a category listing page and follow pagination."""
     global products_scraped
 
     page_num = 1
@@ -273,29 +403,22 @@ async def scrape_listing(http: Session, url: str, proxies: dict, max_items: int)
 
         if response.status_code != 200:
             Actor.log.warning(f"Non-200 status ({response.status_code}) for listing {current_url}")
-            Actor.log.info(f"Response preview: {response.text[:500]}")
             break
 
         products = extract_listing_products(response.text, current_url)
         Actor.log.info(f"Found {len(products)} products on listing page {page_num}")
 
-        if not products:
-            Actor.log.info(f"Page body preview: {response.text[:500]}")
-
-        skipped = 0
         for product in products:
             if products_scraped >= max_items:
                 break
 
             prod_url = product['url'].rstrip('/')
             if not is_product_url(prod_url):
-                skipped += 1
                 continue
             if prod_url in scraped_urls:
                 continue
             scraped_urls.add(prod_url)
 
-            # Fetch the full product page for detailed data
             try:
                 prod_resp = http.get(prod_url, proxies=proxies, timeout=30)
                 if prod_resp.status_code == 200:
@@ -303,7 +426,7 @@ async def scrape_listing(http: Session, url: str, proxies: dict, max_items: int)
                     await Actor.push_data({
                         'url': prod_url,
                         'name': details['name'] or product.get('name', ''),
-                        'price': details['price'] or (product.get('price') if product.get('price') and '$' in str(product.get('price')) else None),
+                        'price': details['price'] or product.get('price'),
                         'priceNumeric': details['priceNumeric'] or parse_price(product.get('price')),
                         'imageUrl': details['imageUrl'] or product.get('image'),
                         'sku': details['sku'],
@@ -313,12 +436,11 @@ async def scrape_listing(http: Session, url: str, proxies: dict, max_items: int)
                     })
                 else:
                     Actor.log.warning(f"Product page {prod_url} returned {prod_resp.status_code}, using listing data")
-                    price_text = product.get('price')
                     await Actor.push_data({
                         'url': prod_url,
                         'name': product.get('name', ''),
-                        'price': price_text if price_text and '$' in str(price_text) else None,
-                        'priceNumeric': parse_price(price_text) if price_text else None,
+                        'price': product.get('price'),
+                        'priceNumeric': parse_price(product.get('price')),
                         'imageUrl': product.get('image'),
                         'sku': None,
                         'availability': None,
@@ -326,27 +448,11 @@ async def scrape_listing(http: Session, url: str, proxies: dict, max_items: int)
                         'scrapedAt': datetime.now(timezone.utc).isoformat(),
                     })
             except Exception as e:
-                Actor.log.warning(f"Failed to fetch product {prod_url}: {e}, using listing data")
-                price_text = product.get('price')
-                await Actor.push_data({
-                    'url': prod_url,
-                    'name': product.get('name', ''),
-                    'price': price_text if price_text and '$' in str(price_text) else None,
-                    'priceNumeric': parse_price(price_text) if price_text else None,
-                    'imageUrl': product.get('image'),
-                    'sku': None,
-                    'availability': None,
-                    'description': None,
-                    'scrapedAt': datetime.now(timezone.utc).isoformat(),
-                })
+                Actor.log.warning(f"Failed to fetch product {prod_url}: {e}")
 
             products_scraped += 1
             Actor.log.info(f"Scraped {products_scraped}/{max_items} products")
 
-        if skipped:
-            Actor.log.info(f"Skipped {skipped} non-product URLs")
-
-        # Check for next page
         next_url = get_next_page_url(response.text, current_url)
         if next_url and next_url != current_url:
             current_url = next_url
@@ -405,14 +511,14 @@ async def main():
         search_terms = actor_input.get("search_terms", [])
         max_items = actor_input.get("max_items", 10)
 
-        # Build URLs from search terms
+        # Build URLs from search terms (search terms use Unbxd API directly)
+        search_queries = []
         start_urls = []
         for term in search_terms:
             term = term.strip()
             if term:
-                search_url = SEARCH_URL_TEMPLATE.format(query=quote_plus(term))
-                start_urls.append(search_url)
-                Actor.log.info(f"Added search term: '{term}' -> {search_url}")
+                search_queries.append(term)
+                Actor.log.info(f"Added search term: '{term}' (will use Unbxd API)")
 
         # Add explicit start URLs
         for item in start_urls_input:
@@ -428,12 +534,12 @@ async def main():
             else:
                 Actor.log.warning(f"Skipping non-APMEX URL: {url}")
 
-        if not start_urls:
+        if not search_queries and not start_urls:
             default_term = "Silver coin"
-            start_urls = [SEARCH_URL_TEMPLATE.format(query=quote_plus(default_term))]
+            search_queries = [default_term]
             Actor.log.info(f"No input provided, defaulting to search: '{default_term}'")
 
-        Actor.log.info(f"Starting APMEX Scraper with {len(start_urls)} start URLs, max_items={max_items}")
+        Actor.log.info(f"Starting APMEX Scraper with {len(search_queries)} search queries, {len(start_urls)} start URLs, max_items={max_items}")
 
         # Set up proxy — APMEX requires US residential proxies (Cloudflare WAF).
         Actor.log.info("Configuring RESIDENTIAL proxy with US country (required for APMEX)")
@@ -451,12 +557,26 @@ async def main():
         # Initialize HTTP session with Chrome TLS impersonation + homepage warm-up
         http = init_session(proxies)
 
-        # Process start URLs
+        # Process search queries via Unbxd API
+        for query in search_queries:
+            if products_scraped >= max_items:
+                break
+            Actor.log.info(f"Using Unbxd API for search query: '{query}'")
+            await scrape_search(http, query, proxies, max_items)
+
+        # Process start URLs (category and product pages)
         for url in start_urls:
             if products_scraped >= max_items:
                 break
 
-            if is_search_url(url) or is_category_url(url):
+            if is_search_url(url):
+                parsed = urlparse(url)
+                qs = parse_qs(parsed.query)
+                query = qs.get('q', [''])[0]
+                if query:
+                    Actor.log.info(f"Using Unbxd API for search URL query: '{query}'")
+                    await scrape_search(http, query, proxies, max_items)
+            elif is_category_url(url):
                 await scrape_listing(http, url, proxies, max_items)
             elif is_product_url(url):
                 await scrape_product(http, url, proxies, max_items)
