@@ -125,6 +125,8 @@ def search_unbxd(http: Session, query: str, proxies: dict, rows: int = 48, start
         price_text = f"${price_val:,.2f}" if price_val else None
 
         image = p.get('imageUrl', '') or p.get('image_url', '') or p.get('productImage', '')
+        if isinstance(image, list):
+            image = image[0] if image else ''
         if image and not image.startswith('http'):
             image = f"https://www.apmex.com{image}"
 
