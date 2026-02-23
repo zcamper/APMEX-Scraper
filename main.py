@@ -118,6 +118,8 @@ def search_unbxd(http: Session, query: str, proxies: dict, rows: int = 48, start
         product_url = p.get('productUrl', '') or p.get('url', '')
         if product_url:
             if not product_url.startswith('http'):
+                if not product_url.startswith('/'):
+                    product_url = f"/{product_url}"
                 product_url = f"https://www.apmex.com{product_url}"
             url = product_url
 
