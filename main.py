@@ -132,6 +132,25 @@ def search_unbxd(http: Session, query: str, proxies: dict, rows: int = 48, start
         if image and not image.startswith('http'):
             image = f"https://www.apmex.com{image}"
 
+        # SKU from uniqueId or product URL
+        sku = str(pid) if pid else None
+
+        # Description from Unbxd data
+        description = p.get('productDescription', '') or p.get('description', '')
+        if isinstance(description, list):
+            description = description[0] if description else ''
+        if description:
+            description = description[:MAX_DESCRIPTION_LENGTH]
+
+        # Availability
+        availability = 'In Stock'
+        avail_val = p.get('availability', '') or p.get('inStock', '')
+        if isinstance(avail_val, bool):
+            availability = 'In Stock' if avail_val else 'Out of Stock'
+        elif isinstance(avail_val, str) and avail_val:
+            if 'out' in avail_val.lower():
+                availability = 'Out of Stock'
+
         if url and title:
             products.append({
                 'url': url,
@@ -139,6 +158,9 @@ def search_unbxd(http: Session, query: str, proxies: dict, rows: int = 48, start
                 'price': price_text,
                 'priceNumeric': float(price_val) if price_val else None,
                 'image': image or None,
+                'sku': sku,
+                'description': description or None,
+                'availability': availability,
             })
 
     return products
@@ -363,9 +385,9 @@ async def scrape_search(http: Session, query: str, proxies: dict, max_items: int
                         'price': product.get('price'),
                         'priceNumeric': product.get('priceNumeric'),
                         'imageUrl': product.get('image'),
-                        'sku': None,
-                        'availability': 'In Stock',
-                        'description': None,
+                        'sku': product.get('sku'),
+                        'availability': product.get('availability', 'In Stock'),
+                        'description': product.get('description'),
                         'scrapedAt': datetime.now(timezone.utc).isoformat(),
                     })
             except Exception as e:
@@ -376,9 +398,9 @@ async def scrape_search(http: Session, query: str, proxies: dict, max_items: int
                     'price': product.get('price'),
                     'priceNumeric': product.get('priceNumeric'),
                     'imageUrl': product.get('image'),
-                    'sku': None,
-                    'availability': 'In Stock',
-                    'description': None,
+                    'sku': product.get('sku'),
+                    'availability': product.get('availability', 'In Stock'),
+                    'description': product.get('description'),
                     'scrapedAt': datetime.now(timezone.utc).isoformat(),
                 })
 
